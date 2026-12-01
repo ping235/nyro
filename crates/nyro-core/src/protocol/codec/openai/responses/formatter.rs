@@ -16,6 +16,10 @@ impl ResponseEncoder for ResponsesResponseFormatter {
         };
         let msg_id = format!("msg_{}", Uuid::new_v4().simple());
 
+        // Output items carry the same terminal status as the envelope; listing
+        // them as `completed` under an `incomplete` response would contradict it.
+        let (status, incomplete_details) = responses_status(resp);
+
         let mut output: Vec<Value> = Vec::new();
         let mut output_text = String::new();
 
@@ -43,7 +47,7 @@ impl ResponseEncoder for ResponsesResponseFormatter {
                             "call_id": call_id,
                             "name": name,
                             "arguments": arguments,
-                            "status": "completed"
+                            "status": status
                         }));
                     }
                     ResponseItem::OutputText { text } => {
@@ -70,7 +74,7 @@ impl ResponseEncoder for ResponsesResponseFormatter {
                     "call_id": tc.id,
                     "name": tc.name,
                     "arguments": tc.arguments,
-                    "status": "completed"
+                    "status": status
                 }));
             }
             output_text.push_str(&resp.content);
@@ -80,7 +84,7 @@ impl ResponseEncoder for ResponsesResponseFormatter {
             output.push(serde_json::json!({
                 "type": "message",
                 "id": msg_id,
-                "status": "completed",
+                "status": status,
                 "role": "assistant",
                 "content": [{
                     "type": "output_text",
@@ -90,10 +94,10 @@ impl ResponseEncoder for ResponsesResponseFormatter {
             }));
         }
 
-        serde_json::json!({
+        let mut body = serde_json::json!({
             "id": resp_id,
             "object": "response",
-            "status": "completed",
+            "status": status,
             "model": resp.model,
             "output": output,
             "output_text": output_text,
@@ -102,6 +106,32 @@ impl ResponseEncoder for ResponsesResponseFormatter {
                 "output_tokens": resp.usage.completion_tokens,
                 "total_tokens": resp.usage.prompt_tokens + resp.usage.completion_tokens
             }
-        })
+        });
+        if let Some(details) = incomplete_details {
+            // `incomplete_details` only belongs alongside `status: "incomplete"`.
+            body["incomplete_details"] = details;
+        }
+        body
+    }
+}
+
+/// Recover the Responses `status` (+ optional `incomplete_details`) from the IR.
+///
+/// The upstream status is not carried in the IR, so it is inferred from the
+/// `stop_reason` the response parser already derived. Reporting a truncated
+/// (`length`) or filtered response as `completed` told clients a partial answer
+/// was whole; every other stop reason (`stop`, `tool_calls`, …) is a normal
+/// completion.
+fn responses_status(resp: &AiResponse) -> (&'static str, Option<Value>) {
+    match resp.stop_reason.as_deref() {
+        Some("length") => (
+            "incomplete",
+            Some(serde_json::json!({ "reason": "max_output_tokens" })),
+        ),
+        Some("content_filter") => (
+            "incomplete",
+            Some(serde_json::json!({ "reason": "content_filter" })),
+        ),
+        _ => ("completed", None),
     }
 }

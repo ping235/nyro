@@ -2664,3 +2664,153 @@ fn responses_round_trip_keeps_image_from_chat_ingress() {
         serde_json::json!(format!("data:image/png;base64,{TINY_PNG_B64}"))
     );
 }
+
+// ── Responses status fidelity ────────────────────────────────────────────────
+
+/// A truncated upstream answer must not be reported as `completed`.
+///
+/// The IR derives `stop_reason = "length"` from `status=incomplete` +
+/// `incomplete_details.reason=max_output_tokens`; the Responses formatter used
+/// to hardcode `status: "completed"`, so clients were told a partial answer was
+/// whole and had nowhere to learn the reason.
+#[test]
+fn responses_formatter_reports_truncated_answer_as_incomplete() {
+    let body = serde_json::json!({
+        "id": "resp_trunc",
+        "model": "gpt-5.4",
+        "status": "incomplete",
+        "incomplete_details": {"reason": "max_output_tokens"},
+        "output": [{
+            "type": "message",
+            "id": "msg_1",
+            "role": "assistant",
+            "status": "incomplete",
+            "content": [{"type": "output_text", "text": "Hi! How can"}]
+        }],
+        "usage": {"input_tokens": 32, "output_tokens": 40}
+    });
+
+    let ir = ResponsesResponseParser
+        .parse_response(body)
+        .expect("responses parse");
+    assert_eq!(
+        ir.stop_reason.as_deref(),
+        Some("length"),
+        "parser must derive a length stop from incomplete/max_output_tokens"
+    );
+
+    let wire = ResponsesResponseFormatter.format_response(&ir);
+    assert_eq!(
+        wire["status"],
+        serde_json::json!("incomplete"),
+        "truncated answer must not be reported as completed, got {}",
+        wire["status"]
+    );
+    assert_eq!(
+        wire["incomplete_details"]["reason"],
+        serde_json::json!("max_output_tokens"),
+        "clients need the truncation reason, got {}",
+        wire["incomplete_details"]
+    );
+    assert_eq!(
+        wire["output"][0]["status"],
+        serde_json::json!("incomplete"),
+        "the output item must not contradict the envelope, got {}",
+        wire["output"][0]["status"]
+    );
+    assert_eq!(
+        wire["output_text"],
+        serde_json::json!("Hi! How can"),
+        "the partial text is still returned"
+    );
+}
+
+/// A content-filtered answer keeps its own reason instead of being flattened
+/// into a max-token truncation.
+#[test]
+fn responses_formatter_preserves_content_filter_reason() {
+    let body = serde_json::json!({
+        "id": "resp_filtered",
+        "model": "gpt-5.4",
+        "status": "incomplete",
+        "incomplete_details": {"reason": "content_filter"},
+        "output": [],
+        "usage": {"input_tokens": 10, "output_tokens": 0}
+    });
+
+    let ir = ResponsesResponseParser
+        .parse_response(body)
+        .expect("responses parse");
+    assert_eq!(ir.stop_reason.as_deref(), Some("content_filter"));
+
+    let wire = ResponsesResponseFormatter.format_response(&ir);
+    assert_eq!(wire["status"], serde_json::json!("incomplete"));
+    assert_eq!(
+        wire["incomplete_details"]["reason"],
+        serde_json::json!("content_filter")
+    );
+}
+
+/// Normal completions keep today's shape: `completed`, and no stray
+/// `incomplete_details` key that would imply otherwise.
+#[test]
+fn responses_formatter_keeps_completed_status_without_incomplete_details() {
+    let body = serde_json::json!({
+        "id": "resp_ok",
+        "model": "gpt-5.4",
+        "status": "completed",
+        "output": [{
+            "type": "message",
+            "id": "msg_1",
+            "role": "assistant",
+            "status": "completed",
+            "content": [{"type": "output_text", "text": "hello"}]
+        }],
+        "usage": {"input_tokens": 3, "output_tokens": 2}
+    });
+
+    let ir = ResponsesResponseParser
+        .parse_response(body)
+        .expect("responses parse");
+    let wire = ResponsesResponseFormatter.format_response(&ir);
+
+    assert_eq!(wire["status"], serde_json::json!("completed"));
+    assert!(
+        wire.get("incomplete_details").is_none(),
+        "a completed response must not carry incomplete_details, got {}",
+        wire
+    );
+    assert_eq!(wire["output"][0]["status"], serde_json::json!("completed"));
+}
+
+/// A tool-calling turn is a normal completion, not a truncation.
+#[test]
+fn responses_formatter_treats_tool_call_turn_as_completed() {
+    let body = serde_json::json!({
+        "id": "resp_tool",
+        "model": "gpt-5.4",
+        "status": "completed",
+        "output": [{
+            "type": "function_call",
+            "id": "fc_1",
+            "call_id": "call_1",
+            "name": "get_weather",
+            "arguments": "{\"city\":\"Paris\"}",
+            "status": "completed"
+        }],
+        "usage": {"input_tokens": 10, "output_tokens": 5}
+    });
+
+    let ir = ResponsesResponseParser
+        .parse_response(body)
+        .expect("responses parse");
+    assert_eq!(ir.stop_reason.as_deref(), Some("tool_calls"));
+
+    let wire = ResponsesResponseFormatter.format_response(&ir);
+    assert_eq!(
+        wire["status"],
+        serde_json::json!("completed"),
+        "tool_calls completes the turn"
+    );
+    assert!(wire.get("incomplete_details").is_none());
+}
