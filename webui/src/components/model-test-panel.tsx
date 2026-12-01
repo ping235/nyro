@@ -1,4 +1,5 @@
 ﻿import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useQuery } from "@tanstack/react-query";
 import { useNavigate } from "react-router-dom";
 import {
   AlertTriangle,
@@ -29,11 +30,11 @@ import {
   buildRequestPath,
   computeMetaTps,
   consumeStream,
+  fetchModelVisionSupport,
   findRequestLog,
   newId,
   readErrorResponse,
   sendChatRequest,
-  supportsImageAttachments,
 } from "@/lib/model-test";
 import type {
   ApiTypeId,
@@ -220,6 +221,27 @@ export function ModelTestPanel({ models, apiKeys }: ModelTestPanelProps) {
     [keyOptions, apiKeyId],
   );
 
+  // Vision capability of the selected route. `null` means the catalog cannot
+  // answer (provider without discovery, unknown model) — attachments are then
+  // allowed, because the gateway is the authority and rejects them explicitly.
+  const { data: modelVisionSupport } = useQuery<boolean | null>({
+    queryKey: [
+      "model-test-vision",
+      selectedModel?.target_provider,
+      selectedModel?.target_model,
+    ],
+    queryFn: () => fetchModelVisionSupport(selectedModel),
+    enabled: Boolean(selectedModel?.target_provider && selectedModel.target_model.trim()),
+    retry: false,
+    staleTime: 60_000,
+  });
+  const modelAcceptsImages = modelVisionSupport !== false;
+  const modelVisionLabel = useMemo(() => {
+    if (modelVisionSupport === true) return isZh ? "支持视觉" : "Vision";
+    if (modelVisionSupport === false) return isZh ? "纯文本" : "Text only";
+    return null;
+  }, [modelVisionSupport, isZh]);
+
   const draftApiType = useMemo(
     () => API_TYPES.find((item) => item.id === configDraft.apiType) ?? API_TYPES[0],
     [configDraft.apiType],
@@ -347,6 +369,14 @@ export function ModelTestPanel({ models, apiKeys }: ModelTestPanelProps) {
       if (!files) return;
       const list = Array.from(files);
       if (list.length === 0) return;
+      if (!modelAcceptsImages) {
+        setNotice(
+          isZh
+            ? `当前模型 ${selectedModel?.name ?? ""} 不支持图片输入，请更换模型或移除图片`
+            : `Model ${selectedModel?.name ?? ""} does not accept image input; switch models or remove the image`,
+        );
+        return;
+      }
       for (const file of list) {
         if (!file.type.startsWith("image/")) {
           setNotice(isZh ? "目前仅支持图片附件" : "Only image attachments are supported");
@@ -364,7 +394,7 @@ export function ModelTestPanel({ models, apiKeys }: ModelTestPanelProps) {
         setNotice(null);
       }
     },
-    [isZh],
+    [isZh, modelAcceptsImages, selectedModel],
   );
 
   const patchMessage = useCallback((id: string, updater: (message: ChatMessage) => ChatMessage) => {
@@ -389,12 +419,25 @@ export function ModelTestPanel({ models, apiKeys }: ModelTestPanelProps) {
       setNotice(isZh ? "该模型要求填写 API Key" : "This model requires an API key");
       return;
     }
-    if (!draft.trim() && attachments.length === 0) return;
-    if (attachments.length > 0 && !supportsImageAttachments(apiType)) {
+    // Attachments whose bytes were dropped by session persistence cannot be sent:
+    // they would reach the gateway as an empty URL and the model would see text only.
+    const keptAttachments = attachments.filter((item) => item.dataUrl.trim() !== "");
+    const droppedCount = attachments.length - keptAttachments.length;
+    if (!draft.trim() && keptAttachments.length === 0) {
+      if (droppedCount > 0) {
+        setNotice(
+          isZh
+            ? "已保存的图片内容已被清理，请重新上传后再发送"
+            : "The saved image data was cleaned up; re-upload it before sending",
+        );
+      }
+      return;
+    }
+    if (keptAttachments.length > 0 && !modelAcceptsImages) {
       setNotice(
         isZh
-          ? "该 API 类型的网关入口暂不支持图片附件，请移除图片或切换 API 类型"
-          : "This API type does not accept image attachments on the gateway; remove them or switch types",
+          ? `当前模型 ${selectedModel.name} 不支持图片输入，请移除图片或更换模型`
+          : `Model ${selectedModel.name} does not accept image input; remove the image or switch models`,
       );
       return;
     }
@@ -403,7 +446,7 @@ export function ModelTestPanel({ models, apiKeys }: ModelTestPanelProps) {
       id: newId("user"),
       role: "user",
       text: draft,
-      attachments,
+      attachments: keptAttachments,
     };
     const assistantId = newId("assistant");
     const outbound = [...history, userMessage];
@@ -532,11 +575,11 @@ export function ModelTestPanel({ models, apiKeys }: ModelTestPanelProps) {
       setSending(false);
     }
   }, [
-    apiType,
     attachments,
     draft,
     history,
     isZh,
+    modelAcceptsImages,
     params,
     patchMessage,
     selectedApiType,
@@ -1002,6 +1045,14 @@ export function ModelTestPanel({ models, apiKeys }: ModelTestPanelProps) {
                 const files = Array.from(event.clipboardData.files ?? []);
                 if (files.length > 0) {
                   event.preventDefault();
+                  if (!modelAcceptsImages) {
+                    setNotice(
+                      isZh
+                        ? `当前模型 ${selectedModel?.name ?? ""} 不支持图片输入`
+                        : `Model ${selectedModel?.name ?? ""} does not accept image input`,
+                    );
+                    return;
+                  }
                   void addFiles(files);
                 }
               }}
@@ -1019,8 +1070,17 @@ export function ModelTestPanel({ models, apiKeys }: ModelTestPanelProps) {
                   variant="ghost"
                   size="icon"
                   className="h-8 w-8 shrink-0 rounded-lg"
-                  title={isZh ? "添加图片" : "Attach image"}
+                  title={
+                    modelAcceptsImages
+                      ? isZh
+                        ? "添加图片"
+                        : "Attach image"
+                      : isZh
+                        ? "当前模型不支持图片输入"
+                        : "The selected model does not accept images"
+                  }
                   aria-label={isZh ? "添加图片" : "Attach image"}
+                  disabled={!modelAcceptsImages}
                   onClick={() => fileInputRef.current?.click()}
                 >
                   <Paperclip className="h-4 w-4" />
@@ -1054,6 +1114,23 @@ export function ModelTestPanel({ models, apiKeys }: ModelTestPanelProps) {
                   <Trash2 className="h-3.5 w-3.5" />
                   {isZh ? "清空" : "Clear"}
                 </Button>
+                {modelVisionLabel ? (
+                  <Badge
+                    variant={modelVisionSupport ? "success" : "secondary"}
+                    className="ml-1.5 shrink-0"
+                    title={
+                      modelVisionSupport
+                        ? isZh
+                          ? "该模型支持图片输入"
+                          : "This model accepts image input"
+                        : isZh
+                          ? "该模型不支持图片输入，附件将被拒绝"
+                          : "This model does not accept image input; attachments are blocked"
+                    }
+                  >
+                    {modelVisionLabel}
+                  </Badge>
+                ) : null}
                 <Badge
                   variant="secondary"
                   className="ml-1.5 shrink-0"

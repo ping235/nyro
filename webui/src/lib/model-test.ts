@@ -1,6 +1,6 @@
 import { getAdminToken } from "./auth";
 import { backend } from "./backend";
-import type { LogPage, RequestLog } from "./types";
+import type { LogPage, ModelCapabilities, RequestLog } from "./types";
 
 /**
  * Ingress API types exposed by the gateway. Every entry maps to a real proxy
@@ -47,9 +47,43 @@ export const API_TYPES: readonly ApiTypeOption[] = [
   },
 ];
 
-/** Ingress types that accept image parts; the Responses ingress is text-only. */
-export function supportsImageAttachments(apiType: ApiTypeId): boolean {
-  return apiType !== "responses";
+/**
+ * Whether a model accepts image input, from its resolved capabilities.
+ *
+ * Three-state on purpose: `null` means the capability source could not answer
+ * (provider without discovery, model missing from the catalog). The UI must not
+ * block the attachment in that case — refusing to send a request because the
+ * metadata lookup failed would be worse than letting the gateway answer.
+ */
+export function supportsImageInput(
+  capabilities: Pick<ModelCapabilities, "input_modalities"> | null | undefined,
+): boolean | null {
+  if (!capabilities || !Array.isArray(capabilities.input_modalities)) return null;
+  if (capabilities.input_modalities.length === 0) return null;
+  return capabilities.input_modalities.some((modality) => modality.toLowerCase() === "image");
+}
+
+/**
+ * Reads a model route's vision capability from the admin backend.
+ *
+ * Returns `null` when the provider has no capability source or the model is
+ * absent from it, so callers can distinguish "no vision" from "unknown".
+ */
+export async function fetchModelVisionSupport(
+  model: { target_provider: string; target_model: string } | null | undefined,
+): Promise<boolean | null> {
+  const providerId = model?.target_provider;
+  const targetModel = model?.target_model?.trim();
+  if (!providerId || !targetModel) return null;
+  try {
+    const capabilities = await backend<ModelCapabilities>("get_model_capabilities", {
+      providerId,
+      model: targetModel,
+    });
+    return supportsImageInput(capabilities);
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -167,8 +201,20 @@ export function newId(prefix = "mt"): string {
   return `${prefix}-${Date.now().toString(36)}-${sequence}`;
 }
 
+/**
+ * Image attachments that still hold their bytes.
+ *
+ * Session persistence strips base64 payloads when the localStorage budget is
+ * tight, leaving a placeholder attachment with an empty `dataUrl`. Sending that
+ * verbatim produced `{"type":"image_url","image_url":{"url":""}}`, which the
+ * upstream accepted as an empty image: the model saw text only and answered
+ * that no image was attached. Drop such attachments instead so the turn is
+ * text-only and honestly reported.
+ */
 function imageAttachments(message: ChatMessage): TestAttachment[] {
-  return message.attachments.filter((item) => item.mime.startsWith("image/"));
+  return message.attachments.filter(
+    (item) => item.mime.startsWith("image/") && item.dataUrl.trim() !== "",
+  );
 }
 
 /** Builds an OpenAI Chat Completions payload from the visible transcript. */
@@ -226,8 +272,11 @@ export type BuildPayloadInput = {
 };
 
 /**
- * Builds an OpenAI Responses payload. The Responses ingress decodes text items
- * only, so image attachments are skipped here (the UI warns about it).
+ * Builds an OpenAI Responses payload.
+ *
+ * Images use the Responses spelling: `input_text`/`output_text` for text and
+ * `input_image` with a `data:` URL for an attachment, matching what the
+ * Responses ingress decoder reads back into the IR.
  */
 export function buildResponsesPayload(input: BuildPayloadInput): Record<string, unknown> {
   const { model, history, params } = input;
@@ -235,15 +284,20 @@ export function buildResponsesPayload(input: BuildPayloadInput): Record<string, 
 
   for (const message of history) {
     if (message.pending || message.error) continue;
-    const text = message.text.trim();
-    if (!text) continue;
+    if (message.role === "user") {
+      const parts: Array<Record<string, unknown>> = [];
+      if (message.text) parts.push({ type: "input_text", text: message.text });
+      for (const image of imageAttachments(message)) {
+        parts.push({ type: "input_image", image_url: image.dataUrl });
+      }
+      if (parts.length === 0) continue;
+      items.push({ role: message.role, content: parts });
+      continue;
+    }
+    if (!message.text.trim()) continue;
     items.push({
       role: message.role,
-      content: [
-        message.role === "user"
-          ? { type: "input_text", text: message.text }
-          : { type: "output_text", text: message.text },
-      ],
+      content: [{ type: "output_text", text: message.text }],
     });
   }
 
