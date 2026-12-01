@@ -1,6 +1,8 @@
 use nyro_core::protocol::codec::anthropic::messages::decoder::AnthropicDecoder;
 use nyro_core::protocol::codec::anthropic::messages::encoder::AnthropicEncoder;
-use nyro_core::protocol::codec::anthropic::messages::stream::AnthropicResponseFormatter;
+use nyro_core::protocol::codec::anthropic::messages::stream::{
+    AnthropicResponseFormatter, AnthropicResponseParser,
+};
 use nyro_core::protocol::codec::google::gemini::encoder::GoogleEncoder;
 use nyro_core::protocol::codec::google::gemini::stream::GoogleStreamFormatter;
 use nyro_core::protocol::codec::openai::compatible::encoder::OpenAIEncoder;
@@ -2813,4 +2815,83 @@ fn responses_formatter_treats_tool_call_turn_as_completed() {
         "tool_calls completes the turn"
     );
     assert!(wire.get("incomplete_details").is_none());
+}
+
+/// Anthropic spells truncation `max_tokens`; the IR must normalize it to
+/// `length` so downstream formatters can recognise a cut-off answer.
+///
+/// Without the mapping the vendor word reached `stop_reason` verbatim, the
+/// Responses formatter saw an unknown reason, and a truncated response was
+/// reported as `completed` with no `incomplete_details`.
+#[test]
+fn anthropic_parser_normalizes_max_tokens_to_length() {
+    let body = serde_json::json!({
+        "id": "msg_trunc",
+        "model": "claude-sonnet-4-6",
+        "role": "assistant",
+        "type": "message",
+        "content": [{"type": "thinking", "thinking": "We need answer count 1 to "}],
+        "stop_reason": "max_tokens",
+        "stop_sequence": null,
+        "usage": {"input_tokens": 36, "output_tokens": 8}
+    });
+
+    let ir = AnthropicResponseParser
+        .parse_response(body)
+        .expect("anthropic parse");
+    assert_eq!(
+        ir.stop_reason.as_deref(),
+        Some("length"),
+        "Anthropic max_tokens must become the canonical length, got {:?}",
+        ir.stop_reason
+    );
+    assert_eq!(ir.usage.completion_tokens, 8);
+}
+
+/// Anthropic egress turns the canonical `length` back into `max_tokens`.
+#[test]
+fn anthropic_formatter_maps_length_back_to_max_tokens() {
+    let mut resp = IrAiResponse::new("msg_1", "claude-sonnet-4-6");
+    resp.content = "partial".to_string();
+    resp.stop_reason = Some("length".to_string());
+
+    let wire = AnthropicResponseFormatter.format_response(&resp);
+    assert_eq!(
+        wire["stop_reason"],
+        serde_json::json!("max_tokens"),
+        "Anthropic clients expect max_tokens, got {}",
+        wire["stop_reason"]
+    );
+}
+
+/// End-to-end of the reported production bug: an Anthropic upstream truncated
+/// at max_output_tokens is surfaced to a Responses client as `incomplete`.
+#[test]
+fn anthropic_truncation_reaches_responses_client_as_incomplete() {
+    let body = serde_json::json!({
+        "id": "msg_trunc",
+        "model": "claude-sonnet-4-6",
+        "role": "assistant",
+        "type": "message",
+        "content": [{"type": "thinking", "thinking": "We need answer count 1 to "}],
+        "stop_reason": "max_tokens",
+        "stop_sequence": null,
+        "usage": {"input_tokens": 36, "output_tokens": 8}
+    });
+
+    let ir = AnthropicResponseParser
+        .parse_response(body)
+        .expect("anthropic parse");
+    let wire = ResponsesResponseFormatter.format_response(&ir);
+
+    assert_eq!(
+        wire["status"],
+        serde_json::json!("incomplete"),
+        "truncated Anthropic answer must reach the Responses client as incomplete, got {}",
+        wire["status"]
+    );
+    assert_eq!(
+        wire["incomplete_details"]["reason"],
+        serde_json::json!("max_output_tokens")
+    );
 }

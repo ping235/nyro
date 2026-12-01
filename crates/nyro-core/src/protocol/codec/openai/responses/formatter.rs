@@ -124,7 +124,10 @@ impl ResponseEncoder for ResponsesResponseFormatter {
 /// completion.
 fn responses_status(resp: &AiResponse) -> (&'static str, Option<Value>) {
     match resp.stop_reason.as_deref() {
-        Some("length") => (
+        // `max_tokens` is the Anthropic spelling; the IR normalizes it to
+        // `length`, but tolerate the raw vendor word so truncation is never
+        // misreported as a complete answer.
+        Some("length" | "max_tokens") => (
             "incomplete",
             Some(serde_json::json!({ "reason": "max_output_tokens" })),
         ),

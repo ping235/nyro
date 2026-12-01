@@ -91,6 +91,12 @@ impl ResponseDecoder for AnthropicResponseParser {
             .map(|r| match r {
                 "end_turn" => "stop".to_string(),
                 "tool_use" => "tool_calls".to_string(),
+                // Anthropic spells a truncated answer `max_tokens`; the IR uses
+                // the canonical `length` that every other codec already emits.
+                // Passing the vendor word through left truncation unrecognizable
+                // to the Responses/OpenAI formatters, so a cut-off answer was
+                // reported as a complete one.
+                "max_tokens" => "length".to_string(),
                 other => other.to_string(),
             });
 
@@ -157,6 +163,8 @@ impl ResponseEncoder for AnthropicResponseFormatter {
         let stop_reason = resp.stop_reason.as_deref().map(|r| match r {
             "stop" => "end_turn",
             "tool_calls" => "tool_use",
+            // Canonical IR `length` → Anthropic's `max_tokens` (see the parser).
+            "length" => "max_tokens",
             other => other,
         });
 
