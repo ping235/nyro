@@ -2488,3 +2488,179 @@ fn responses_completed_status_never_leaks_completed_as_chat_finish_reason() {
         serde_json::json!("Hi! What can I help you with?")
     );
 }
+
+// ── Responses image fidelity ─────────────────────────────────────────────────
+
+const TINY_PNG_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+
+fn responses_input_parts(body: &serde_json::Value) -> Vec<serde_json::Value> {
+    body.get("input")
+        .and_then(|v| v.as_array())
+        .and_then(|items| items.first())
+        .and_then(|item| item.get("content"))
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default()
+}
+
+#[test]
+fn responses_encoder_preserves_user_image_as_input_image() {
+    let req = responses_request(
+        vec![Message {
+            role: IrRole::User,
+            content: IrMessageContent::Blocks(vec![
+                IrContentBlock::Text {
+                    text: "描述一下截图内容".to_string(),
+                    cache_control: None,
+                },
+                IrContentBlock::Image {
+                    source: MediaSource::Base64 {
+                        media_type: "image/png".to_string(),
+                        data: TINY_PNG_B64.to_string(),
+                    },
+                    cache_control: None,
+                },
+            ]),
+            tool_calls: None,
+            tool_call_id: None,
+            meta: None,
+        }],
+        true,
+    );
+
+    let (body, _) = ResponsesEncoder.encode_request(&req).expect("encode");
+    let parts = responses_input_parts(&body);
+
+    assert_eq!(
+        parts.len(),
+        2,
+        "text and image must both survive the transform, got {parts:?}"
+    );
+    assert_eq!(parts[0]["type"], serde_json::json!("input_text"));
+    assert_eq!(parts[1]["type"], serde_json::json!("input_image"));
+    assert_eq!(
+        parts[1]["image_url"],
+        serde_json::json!(format!("data:image/png;base64,{TINY_PNG_B64}")),
+        "inline base64 must be rebuilt into a data URL"
+    );
+}
+
+#[test]
+fn responses_encoder_preserves_remote_image_url() {
+    let req = responses_request(
+        vec![Message {
+            role: IrRole::User,
+            content: IrMessageContent::Blocks(vec![IrContentBlock::Image {
+                source: MediaSource::Url("https://example.com/a.png".to_string()),
+                cache_control: None,
+            }]),
+            tool_calls: None,
+            tool_call_id: None,
+            meta: None,
+        }],
+        true,
+    );
+
+    let (body, _) = ResponsesEncoder.encode_request(&req).expect("encode");
+    let parts = responses_input_parts(&body);
+
+    assert_eq!(parts.len(), 1, "image-only turn must still be emitted");
+    assert_eq!(parts[0]["type"], serde_json::json!("input_image"));
+    assert_eq!(
+        parts[0]["image_url"],
+        serde_json::json!("https://example.com/a.png")
+    );
+}
+
+#[test]
+fn responses_encoder_keeps_assistant_text_as_output_text() {
+    let req = responses_request(
+        vec![Message {
+            role: IrRole::Assistant,
+            content: IrMessageContent::Text("done".to_string()),
+            tool_calls: None,
+            tool_call_id: None,
+            meta: None,
+        }],
+        true,
+    );
+
+    let (body, _) = ResponsesEncoder.encode_request(&req).expect("encode");
+    let parts = responses_input_parts(&body);
+
+    assert_eq!(parts[0]["type"], serde_json::json!("output_text"));
+    assert_eq!(parts[0]["text"], serde_json::json!("done"));
+}
+
+#[test]
+fn responses_decoder_reads_input_image_into_image_block() {
+    let body = serde_json::json!({
+        "model": "gpt-5.4",
+        "input": [{
+            "type": "message",
+            "role": "user",
+            "content": [
+                {"type": "input_text", "text": "描述一下截图内容"},
+                {"type": "input_image", "image_url": format!("data:image/png;base64,{TINY_PNG_B64}")}
+            ]
+        }]
+    });
+
+    let req = ResponsesDecoder
+        .decode_request(body)
+        .expect("decode request should succeed");
+
+    let IrMessageContent::Blocks(blocks) = &req.messages[0].content else {
+        panic!(
+            "image must keep a block list, got {:?}",
+            req.messages[0].content
+        );
+    };
+    assert_eq!(blocks.len(), 2);
+    assert_eq!(blocks[0].as_text(), Some("描述一下截图内容"));
+    assert!(
+        matches!(
+            &blocks[1],
+            IrContentBlock::Image {
+                source: MediaSource::Base64 { media_type, data },
+                ..
+            } if media_type == "image/png" && data == TINY_PNG_B64
+        ),
+        "expected inline image block, got {:?}",
+        blocks[1]
+    );
+}
+
+#[test]
+fn responses_round_trip_keeps_image_from_chat_ingress() {
+    let chat_body = serde_json::json!({
+        "model": "gpt-5.4",
+        "stream": true,
+        "messages": [{
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "描述一下截图内容"},
+                {"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{TINY_PNG_B64}")}}
+            ]
+        }]
+    });
+
+    // Chat ingress → IR → Responses egress. This is the exact path that used to
+    // silently drop the image when a provider speaks the Responses API.
+    let mut req = nyro_core::protocol::codec::openai::compatible::decoder::OpenAIDecoder
+        .decode_request(chat_body)
+        .expect("chat decode");
+    req.model = "gpt-5.4".to_string();
+
+    let (body, _) = ResponsesEncoder.encode_request(&req).expect("encode");
+    let parts = responses_input_parts(&body);
+    let image_part = parts
+        .iter()
+        .find(|part| part["type"] == serde_json::json!("input_image"))
+        .unwrap_or_else(|| panic!("image lost across chat→responses, parts={parts:?}"));
+
+    assert_eq!(
+        image_part["image_url"],
+        serde_json::json!(format!("data:image/png;base64,{TINY_PNG_B64}"))
+    );
+}

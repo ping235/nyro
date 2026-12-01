@@ -8,8 +8,9 @@ use serde_json::Value;
 use crate::protocol::RequestDecoder;
 use crate::protocol::ids::OPENAI_RESPONSES_V1;
 use crate::protocol::ir::{
-    AiRequest, GenerationConfig, Message, MessageContent, OpenAIResponsesExt, ProtocolExt,
-    ReasoningConfig, Role, StreamConfig, ToolCall, ToolChoice, ToolSpec,
+    AiRequest, ContentBlock, GenerationConfig, MediaSource, Message, MessageContent,
+    OpenAIResponsesExt, ProtocolExt, ReasoningConfig, Role, StreamConfig, ToolCall, ToolChoice,
+    ToolSpec,
 };
 
 pub struct ResponsesDecoder;
@@ -339,23 +340,53 @@ fn decode_message_item(item: &Value) -> Result<Option<Message>> {
     let content = match item.get("content") {
         Some(Value::String(text)) => MessageContent::Text(text.clone()),
         Some(Value::Array(blocks)) => {
-            let mut texts = Vec::new();
+            let mut content_blocks = Vec::new();
             for block in blocks {
                 let block_type = block.get("type").and_then(|v| v.as_str()).unwrap_or("text");
                 match block_type {
                     "input_text" | "output_text" | "text" => {
                         if let Some(text) = block.get("text").and_then(|t| t.as_str()) {
-                            texts.push(text.to_string());
+                            if !text.is_empty() {
+                                content_blocks.push(ContentBlock::Text {
+                                    text: text.to_string(),
+                                    cache_control: None,
+                                });
+                            }
+                        }
+                    }
+                    // `input_image` carries the same payload shape as Chat's
+                    // `image_url`: either an inline `data:` URL or a remote one.
+                    "input_image" => {
+                        if let Some(url) = block.get("image_url").and_then(|v| v.as_str()) {
+                            if let Some(source) = media_source_from_url(url) {
+                                content_blocks.push(ContentBlock::Image {
+                                    source,
+                                    cache_control: None,
+                                });
+                            }
                         }
                     }
                     _ => {}
                 }
             }
-            let text = texts.join("");
-            if text.is_empty() {
+            if content_blocks.is_empty() {
                 return Ok(None);
             }
-            MessageContent::Text(text)
+            // Keep the plain-string shape when the message is text-only so
+            // downstream encoders take their simplest path.
+            if content_blocks
+                .iter()
+                .all(|block| matches!(block, ContentBlock::Text { .. }))
+            {
+                let text = content_blocks
+                    .iter()
+                    .filter_map(|block| block.as_text())
+                    .collect::<Vec<_>>()
+                    .join("");
+                MessageContent::Text(text)
+            } else {
+                MessageContent::Blocks(content_blocks)
+            }
         }
         Some(_) => anyhow::bail!("unsupported content type in responses input item"),
         None => return Ok(None),
@@ -371,6 +402,28 @@ fn decode_message_item(item: &Value) -> Result<Option<Message>> {
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
+
+/// Decode an `input_image.image_url` value into a media source.
+///
+/// Inline `data:` URLs become [`MediaSource::Base64`] so the IR no longer
+/// carries an encoding prefix; everything else stays a remote URL.
+fn media_source_from_url(url: &str) -> Option<MediaSource> {
+    if url.trim().is_empty() {
+        return None;
+    }
+    if let Some(rest) = url.strip_prefix("data:")
+        && let Some(semi) = rest.find(';')
+    {
+        let media_type = rest[..semi].to_string();
+        if let Some(data) = rest[semi + 1..].strip_prefix("base64,") {
+            return Some(MediaSource::Base64 {
+                media_type,
+                data: data.to_string(),
+            });
+        }
+    }
+    Some(MediaSource::Url(url.to_string()))
+}
 
 fn parse_tools(raw_tools: Option<&Value>) -> Result<Option<Vec<ToolSpec>>> {
     let Some(Value::Array(items)) = raw_tools else {

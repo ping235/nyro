@@ -15,7 +15,7 @@ use serde_json::Value;
 
 use crate::protocol::RequestEncoder;
 use crate::protocol::ir::AiRequest;
-use crate::protocol::ir::request::{Role, ToolChoice};
+use crate::protocol::ir::request::{ContentBlock, MediaSource, Message, MessageContent, Role, ToolChoice};
 
 /// Encoder for the OpenAI Responses API (`POST /v1/responses`).
 ///
@@ -42,21 +42,16 @@ impl RequestEncoder for ResponsesEncoder {
                     }
                 }
                 Role::User | Role::Assistant => {
-                    let text = message.content.to_text();
-                    if !text.is_empty() {
+                    let parts = encode_message_parts(message);
+                    if !parts.is_empty() {
                         let role_str = match message.role {
                             Role::User => "user",
                             _ => "assistant",
                         };
-                        let content_type = if message.role == Role::Assistant {
-                            "output_text"
-                        } else {
-                            "input_text"
-                        };
                         input.push(serde_json::json!({
                             "type": "message",
                             "role": role_str,
-                            "content": [{"type": content_type, "text": text}]
+                            "content": parts
                         }));
                     }
                     if let Some(tool_calls) = &message.tool_calls {
@@ -183,5 +178,68 @@ fn tool_choice_to_value(tc: &ToolChoice) -> Value {
             "function": {"name": name}
         }),
         ToolChoice::Raw(v) => v.clone(),
+    }
+}
+
+/// Encode one message's content as Responses `content` parts.
+///
+/// Responses mirrors Chat's part list, so image blocks survive the transform
+/// instead of being flattened by [`MessageContent::to_text`] (which keeps text
+/// only). Assistant turns keep `output_text`; user turns use `input_text`.
+fn encode_message_parts(message: &Message) -> Vec<Value> {
+    let text_part_type = if message.role == Role::Assistant {
+        "output_text"
+    } else {
+        "input_text"
+    };
+
+    match &message.content {
+        MessageContent::Text(text) => {
+            if text.is_empty() {
+                Vec::new()
+            } else {
+                vec![serde_json::json!({"type": text_part_type, "text": text})]
+            }
+        }
+        MessageContent::Blocks(blocks) => blocks
+            .iter()
+            .filter_map(|block| encode_content_block(block, text_part_type))
+            .collect(),
+    }
+}
+
+/// Encode a single IR block as a Responses content part.
+///
+/// Returns `None` for blocks already expressed elsewhere in the Responses
+/// shape (assistant tool calls are emitted as `function_call` items, thinking
+/// has no Responses counterpart) or for empty text, so callers never see an
+/// empty part array.
+fn encode_content_block(block: &ContentBlock, text_part_type: &str) -> Option<Value> {
+    match block {
+        ContentBlock::Text { text, .. } => (!text.is_empty())
+            .then(|| serde_json::json!({"type": text_part_type, "text": text})),
+        ContentBlock::Image { source, .. } => {
+            let url = media_source_to_url(source);
+            if url.trim().is_empty() {
+                return None;
+            }
+            Some(serde_json::json!({"type": "input_image", "image_url": url}))
+        }
+        ContentBlock::Thinking { .. } | ContentBlock::RedactedThinking { .. } => None,
+        other => {
+            let text = other.as_text()?;
+            (!text.is_empty()).then(|| serde_json::json!({"type": text_part_type, "text": text}))
+        }
+    }
+}
+
+/// Rebuild the Chat-style `data:` URL Responses expects for `input_image`.
+fn media_source_to_url(source: &MediaSource) -> String {
+    match source {
+        MediaSource::Base64 { media_type, data } => {
+            format!("data:{media_type};base64,{data}")
+        }
+        MediaSource::Url(url) => url.clone(),
+        MediaSource::FileId { file_id, .. } => file_id.clone(),
     }
 }
