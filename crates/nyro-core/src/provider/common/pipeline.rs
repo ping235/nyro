@@ -53,6 +53,7 @@ where
 
     // 4. codec encode
     let egress_handler = ctx.protocol.handler();
+    ensure_image_supported(req, ctx)?;
     let encoder = egress_handler.make_request_encoder();
     let (mut body, mut extra_headers) = encoder
         .encode_request(req)
@@ -63,6 +64,9 @@ where
         .post_encode(&vendor_ctx, &mut body, &mut extra_headers)
         .await
         .map_err(GatewayError::internal)?;
+
+    // 5b. verify the encoded body still carries the client's image input.
+    ensure_image_encoded(req, ctx, &body)?;
 
     // 6. auth headers
     //
@@ -106,8 +110,112 @@ where
     Ok(crate::provider::outbound::OutboundRequest { url, headers, body })
 }
 
-/// Standard `parse_response` pipeline:
-/// `pre_parse → codec_parse → reasoning_normalization → post_parse`.
+/// What to do when a request carries images and the egress endpoint declares
+/// no vision support.
+#[derive(Debug, PartialEq, Eq)]
+enum ImageDropVerdict {
+    /// Nothing to protect: no image, or the endpoint accepts images.
+    Allow,
+    /// Tool-result images only — handled per protocol, so report but continue.
+    Warn,
+    /// A directly attached image would vanish; reject the request.
+    Reject,
+}
+
+/// Decide the verdict for `req` against an egress endpoint's vision support.
+///
+/// Kept pure so every branch is directly testable; [`ensure_image_supported`]
+/// only maps the verdict onto logging and errors.
+fn image_drop_verdict(req: &crate::protocol::ir::AiRequest, multimodal: bool) -> ImageDropVerdict {
+    if !req.carries_image() || multimodal {
+        return ImageDropVerdict::Allow;
+    }
+    if req.has_direct_image() {
+        ImageDropVerdict::Reject
+    } else {
+        ImageDropVerdict::Warn
+    }
+}
+
+/// Reject a request whose directly attached image the egress endpoint cannot
+/// represent.
+///
+/// Cross-protocol encoders that lack image support flatten content through
+/// `MessageContent::to_text()`, which drops every non-text block. The upstream
+/// model then answers normally but reports that no image was attached — a
+/// silent failure the client cannot diagnose. Fail loudly instead: the request
+/// ends as `422 NYRO_PROTOCOL_LOSSY_REJECTED` naming the dropped field.
+///
+/// Tool-result images are reported but not rejected: they are not the client's
+/// own attachment and some encoders inline them as a JSON payload.
+fn ensure_image_supported(
+    req: &crate::protocol::ir::AiRequest,
+    ctx: &crate::provider::vendor::ProviderCtx<'_>,
+) -> Result<(), GatewayError> {
+    let multimodal = ctx.protocol.handler().capabilities().multimodal;
+    match image_drop_verdict(req, multimodal) {
+        ImageDropVerdict::Allow => Ok(()),
+        ImageDropVerdict::Warn => {
+            tracing::warn!(
+                egress = %ctx.protocol,
+                model = %req.model,
+                "egress endpoint declares no vision support; tool-result images may be inlined as text"
+            );
+            Ok(())
+        }
+        ImageDropVerdict::Reject => Err(GatewayError::ProtocolLossyRejected {
+            lost: vec!["messages[].content[].image".to_string()],
+        }),
+    }
+}
+
+/// Verify the encoded body still contains the image the caller attached.
+///
+/// [`ensure_image_supported`] catches endpoints that declare no vision support.
+/// This second check covers the sharper case: an endpoint advertising
+/// `multimodal` whose encoder still flattens content. It runs on the finished
+/// body so it also sees vendor `post_encode` rewrites.
+fn ensure_image_encoded(
+    req: &crate::protocol::ir::AiRequest,
+    ctx: &crate::provider::vendor::ProviderCtx<'_>,
+    body: &serde_json::Value,
+) -> Result<(), GatewayError> {
+    if !req.has_direct_image() || body_has_image(body) {
+        return Ok(());
+    }
+    tracing::warn!(
+        egress = %ctx.protocol,
+        model = %req.model,
+        "encoded request body lost the client's image input"
+    );
+    Err(GatewayError::ProtocolLossyRejected {
+        lost: vec!["messages[].content[].image".to_string()],
+    })
+}
+
+/// Whether an encoded wire body carries any image part.
+///
+/// Each protocol spells images differently, so both the discriminator and the
+/// payload key are inspected: Chat/Responses use `{"type": "image_url" |
+/// "input_image"}`, Anthropic uses `{"type": "image", "source": …}` and Gemini
+/// has no discriminator at all, only `inlineData` / `fileData`.
+fn body_has_image(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Array(items) => items.iter().any(body_has_image),
+        serde_json::Value::Object(map) => {
+            let is_image_part = map
+                .get("type")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|t| matches!(t, "image" | "input_image" | "image_url"))
+                || map.contains_key("inlineData")
+                || map.contains_key("fileData");
+            is_image_part || map.values().any(body_has_image)
+        }
+        _ => false,
+    }
+}
+
+/// Standard `parse_response` pipeline:/// `pre_parse → codec_parse → reasoning_normalization → post_parse`.
 pub async fn parse_response<V>(
     vendor: &V,
     resp: crate::provider::inbound::InboundResponse,
@@ -511,6 +619,178 @@ mod tests {
             out.url,
             "https://gemini-proxy.local/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse",
             "Gemini stream passthrough selects streaming from the URL action, not a body stream flag",
+        );
+    }
+
+    // ── Image fidelity guards ────────────────────────────────────────────────
+
+    fn chat_request_with_image() -> AiRequest {
+        use crate::protocol::ir::{ContentBlock, MediaSource, Message, MessageContent, Role};
+        let messages = vec![Message {
+            role: Role::User,
+            content: MessageContent::Blocks(vec![
+                ContentBlock::Text {
+                    text: "describe this".into(),
+                    cache_control: None,
+                },
+                ContentBlock::Image {
+                    source: MediaSource::Base64 {
+                        media_type: "image/png".into(),
+                        data: "iVBORw0KGgo=".into(),
+                    },
+                    cache_control: None,
+                },
+            ]),
+            tool_calls: None,
+            tool_call_id: None,
+            meta: None,
+        }];
+        let mut req = AiRequest::new("ignored-by-actual-model", messages);
+        req.meta.source_protocol = Some(OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1);
+        req
+    }
+
+    /// The body guard is the safety net behind `ensure_image_supported`: a body
+    /// that lost the image must be rejected, not forwarded as text.
+    #[test]
+    fn body_has_image_detects_every_protocol_spelling() {
+        let chat = serde_json::json!({
+            "messages": [{"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA"}}
+            ]}]
+        });
+        let responses = serde_json::json!({
+            "input": [{"content": [{"type": "input_image", "image_url": "data:image/png;base64,AA"}]}]
+        });
+        let anthropic = serde_json::json!({
+            "messages": [{"content": [{"type": "image", "source": {"type": "base64"}}]}]
+        });
+        let gemini = serde_json::json!({
+            "contents": [{"parts": [{"inlineData": {"mimeType": "image/png", "data": "AA"}}]}]
+        });
+
+        assert!(body_has_image(&chat), "chat image_url must be detected");
+        assert!(body_has_image(&responses), "responses input_image must be detected");
+        assert!(body_has_image(&anthropic), "anthropic image must be detected");
+        assert!(body_has_image(&gemini), "gemini inlineData must be detected");
+
+        let text_only = serde_json::json!({"messages": [{"content": "hello"}]});
+        assert!(!body_has_image(&text_only), "text-only bodies are not images");
+    }
+
+    #[test]
+    fn request_carries_image_reports_user_image_and_tool_result_image() {
+        use crate::protocol::ir::{ContentBlock, Message, MessageContent, Role};
+
+        assert!(
+            chat_request_with_image().carries_image(),
+            "a user image block must be detected"
+        );
+
+        let mut tool_req = minimal_chat_request();
+        tool_req.messages.push(Message {
+            role: Role::Tool,
+            content: MessageContent::Blocks(vec![ContentBlock::ToolResult {
+                tool_use_id: "call_1".into(),
+                content: serde_json::json!([
+                    {"type": "image", "source": {"type": "base64", "data": "AA"}}
+                ]),
+                is_error: None,
+                cache_control: None,
+            }]),
+            tool_calls: None,
+            tool_call_id: Some("call_1".into()),
+            meta: None,
+        });
+        assert!(
+            tool_req.carries_image(),
+            "an image nested in a tool result must be detected"
+        );
+
+        assert!(
+            !minimal_chat_request().carries_image(),
+            "text-only requests carry no image"
+        );
+        assert!(
+            !minimal_chat_request().carries_image(),
+            "an empty text block list carries no image"
+        );
+    }
+
+    #[test]
+    fn image_drop_verdict_rejects_only_lost_direct_images() {
+        use crate::protocol::ir::{ContentBlock, Message, MessageContent, Role};
+
+        let with_image = chat_request_with_image();
+        assert_eq!(
+            image_drop_verdict(&with_image, false),
+            ImageDropVerdict::Reject,
+            "a direct image on a non-vision endpoint must be rejected"
+        );
+        assert_eq!(
+            image_drop_verdict(&with_image, true),
+            ImageDropVerdict::Allow,
+            "a vision endpoint may receive the image"
+        );
+
+        let text_only = minimal_chat_request();
+        assert_eq!(
+            image_drop_verdict(&text_only, false),
+            ImageDropVerdict::Allow,
+            "text-only requests never trip the guard"
+        );
+
+        // Tool-result images survive as an inlined JSON payload on some
+        // encoders, so they warn instead of failing the client's request.
+        let mut tool_req = minimal_chat_request();
+        tool_req.messages.push(Message {
+            role: Role::Tool,
+            content: MessageContent::Blocks(vec![ContentBlock::ToolResult {
+                tool_use_id: "call_1".into(),
+                content: serde_json::json!([
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA"}}
+                ]),
+                is_error: None,
+                cache_control: None,
+            }]),
+            tool_calls: None,
+            tool_call_id: Some("call_1".into()),
+            meta: None,
+        });
+        assert_eq!(
+            image_drop_verdict(&tool_req, false),
+            ImageDropVerdict::Warn,
+            "tool-result images warn rather than reject"
+        );
+    }
+
+    /// End-to-end: a Chat request with an image that egresses to Responses must
+    /// keep the image (guarded above) instead of reaching the model as text.
+    #[tokio::test]
+    async fn build_request_keeps_image_on_responses_egress() {
+        use crate::protocol::ids::OPENAI_RESPONSES_V1;
+
+        let gw = build_test_gateway().await;
+        let provider = provider_with_api_key("k");
+        let mut req = chat_request_with_image();
+        let ctx = ProviderCtx {
+            provider: &provider,
+            protocol: OPENAI_RESPONSES_V1,
+            egress_base_url: "https://upstream.local",
+            api_key: &provider.api_key,
+            actual_model: "gpt-test",
+            credential: None,
+            gw: &gw,
+            disable_default_auth: false,
+        };
+
+        let out = build_request(&FakeBearerVendor, &mut req, &ctx)
+            .await
+            .expect("image must survive chat → responses");
+        assert!(
+            body_has_image(&out.body),
+            "upstream body lost the image: {}",
+            out.body
         );
     }
 }

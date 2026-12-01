@@ -345,25 +345,25 @@ fn decode_message_item(item: &Value) -> Result<Option<Message>> {
                 let block_type = block.get("type").and_then(|v| v.as_str()).unwrap_or("text");
                 match block_type {
                     "input_text" | "output_text" | "text" => {
-                        if let Some(text) = block.get("text").and_then(|t| t.as_str()) {
-                            if !text.is_empty() {
-                                content_blocks.push(ContentBlock::Text {
-                                    text: text.to_string(),
-                                    cache_control: None,
-                                });
-                            }
+                        if let Some(text) = block.get("text").and_then(|t| t.as_str())
+                            && !text.is_empty()
+                        {
+                            content_blocks.push(ContentBlock::Text {
+                                text: text.to_string(),
+                                cache_control: None,
+                            });
                         }
                     }
                     // `input_image` carries the same payload shape as Chat's
                     // `image_url`: either an inline `data:` URL or a remote one.
                     "input_image" => {
-                        if let Some(url) = block.get("image_url").and_then(|v| v.as_str()) {
-                            if let Some(source) = media_source_from_url(url) {
-                                content_blocks.push(ContentBlock::Image {
-                                    source,
-                                    cache_control: None,
-                                });
-                            }
+                        if let Some(url) = block.get("image_url").and_then(|v| v.as_str())
+                            && let Some(source) = media_source_from_url(url)
+                        {
+                            content_blocks.push(ContentBlock::Image {
+                                source,
+                                cache_control: None,
+                            });
                         }
                     }
                     _ => {}

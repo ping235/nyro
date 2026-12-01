@@ -229,6 +229,56 @@ impl ContentBlock {
             Self::ToolResult { .. } | Self::ServerToolResult { .. }
         )
     }
+
+    /// Whether this block carries a model-visible image.
+    ///
+    /// Images may arrive either as a dedicated [`ContentBlock::Image`] block or
+    /// nested inside a tool result payload (tool-result images). Both count as
+    /// vision input; text-only fallbacks such as `to_text()` do not.
+    pub fn carries_image(&self) -> bool {
+        match self {
+            Self::Image { .. } => true,
+            Self::ToolResult { content, .. } | Self::ServerToolResult { content, .. } => {
+                content_has_image(content)
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether this block is a top-level image the client attached directly.
+    ///
+    /// Tool-result images are excluded: some egress encoders inline them as a
+    /// serialized JSON payload inside the text channel rather than dropping
+    /// them. Only a direct image block is guaranteed to vanish when the egress
+    /// encoder flattens content, so only that case is rejected outright.
+    pub fn is_direct_image(&self) -> bool {
+        matches!(self, Self::Image { .. })
+    }
+}
+
+/// Whether a nested JSON content payload contains any image part.
+///
+/// Tool results keep their payload as `Value`, so the parts are inspected
+/// generically: `{"type": "image"}` (Anthropic), `{"type": "input_image"}`
+/// (Responses), `{"type": "image_url"}` (Chat) and Gemini's `inlineData` /
+/// `fileData` all match.
+fn content_has_image(content: &Value) -> bool {
+    match content {
+        Value::Array(parts) => parts.iter().any(content_has_image),
+        Value::Object(map) => {
+            let is_image_part = map
+                .get("type")
+                .and_then(Value::as_str)
+                .is_some_and(|t| matches!(t, "image" | "input_image" | "image_url"))
+                || map.contains_key("inlineData")
+                || map.contains_key("fileData");
+            is_image_part
+                || map
+                    .values()
+                    .any(|value| matches!(value, Value::Array(_)) && content_has_image(value))
+        }
+        _ => false,
+    }
 }
 
 /// Message content — either a plain string or a typed block list.
@@ -473,8 +523,7 @@ pub struct AiRequest {
 
 impl AiRequest {
     /// Convenience constructor with minimal required fields.
-    pub fn new(model: impl Into<String>, messages: Vec<Message>) -> Self {
-        Self {
+    pub fn new(model: impl Into<String>, messages: Vec<Message>) -> Self {        Self {
             model: model.into(),
             messages,
             system: None,
@@ -499,5 +548,29 @@ impl AiRequest {
         } else {
             None
         }
+    }
+
+    /// Whether any message in this request carries model-visible image input.
+    ///
+    /// Used to detect a transform that would silently discard a user's
+    /// attachment: the request can only be served by an endpoint that declares
+    /// [`crate::protocol::ids::EndpointCapabilities::multimodal`].
+    pub fn carries_image(&self) -> bool {
+        self.messages.iter().any(|message| match &message.content {
+            MessageContent::Text(_) => false,
+            MessageContent::Blocks(blocks) => blocks.iter().any(ContentBlock::carries_image),
+        })
+    }
+
+    /// Whether the caller directly attached an image (not via a tool result).
+    ///
+    /// This is the actionable subset: a dropped attachment produces a model
+    /// reply denying the image exists, while tool-result images have protocol
+    /// specific handling (see [`ContentBlock::is_direct_image`]).
+    pub fn has_direct_image(&self) -> bool {
+        self.messages.iter().any(|message| match &message.content {
+            MessageContent::Text(_) => false,
+            MessageContent::Blocks(blocks) => blocks.iter().any(ContentBlock::is_direct_image),
+        })
     }
 }
